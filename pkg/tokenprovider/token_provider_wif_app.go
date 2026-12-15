@@ -123,8 +123,10 @@ func (c WIFAppConfig) Validate() error {
 // Federation with an application identity, configured by cfg.WIFAppConfig. It
 // returns an error when the configuration is missing or invalid.
 //
-// Identity provider and STS tokens are cached and refreshed shortly before they
-// expire, so each data source instance should reuse one provider per route.
+// The Google access token is cached and refreshed shortly before it expires, so
+// each data source instance should reuse one provider per route. A refresh runs
+// the whole chain (identity provider, STS and, if set, IAM Credentials) with the
+// context of the request that needs the token.
 func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 	if cfg.WIFAppConfig == nil {
 		return nil, errors.New("workload identity federation (application) configuration is missing")
@@ -142,16 +144,13 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		}
 		httpClient = &c
 	}
-	// The token sources outlive any single request, so they get their own context.
-	// oauth2 and externalaccount take their HTTP client from it.
-	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
 
 	universe := wif.UniverseDomain
 	if universe == "" {
 		universe = wifAppDefaultUniverse
 	}
 
-	idp := clientcredentials.Config{
+	idp := &clientcredentials.Config{
 		ClientID:     strings.TrimSpace(wif.IdpClientID),
 		ClientSecret: wif.IdpClientSecret,
 		TokenURL:     strings.TrimSpace(wif.IdpTokenURL),
@@ -166,7 +165,7 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		Audience:             normalizeWIFAudience(wif.PoolProvider, universe),
 		SubjectTokenType:     wifAppJWTSubjectTokenType,
 		TokenURL:             fmt.Sprintf(wifAppSTSTokenURL, universe),
-		SubjectTokenSupplier: &idpSubjectTokenSupplier{source: idp.TokenSource(ctx)},
+		SubjectTokenSupplier: &idpSubjectTokenSupplier{idp: idp},
 		UniverseDomain:       universe,
 		// The STS exchange scope. IAM roles, not this scope, limit what the federated
 		// identity can do.
@@ -185,42 +184,64 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		}
 	}
 
-	source, err := externalaccount.NewTokenSource(ctx, eaCfg)
-	if err != nil {
+	source := &wifAppSource{
+		cacheKey:   createCacheKey("wifapp", &cfg),
+		httpClient: httpClient,
+		config:     eaCfg,
+	}
+	// Check the configuration now, so that problems are reported when the provider
+	// is created rather than on the first request. This makes no network calls.
+	if _, err := source.newTokenSource(context.Background()); err != nil {
 		return nil, fmt.Errorf("creating workload identity federation token source: %w", err)
 	}
 
 	return &tokenProviderImpl{
-		tokenSource: &wifAppSource{
-			cacheKey: createCacheKey("wifapp", &cfg),
-			source:   source,
-		},
-		cache: map[string]oauth2.Token{},
+		tokenSource: source,
+		cache:       map[string]oauth2.Token{},
 	}, nil
 }
 
 type wifAppSource struct {
-	cacheKey string
-	source   oauth2.TokenSource
+	cacheKey   string
+	httpClient *http.Client
+	config     externalaccount.Config
 }
 
 func (s *wifAppSource) getCacheKey() string {
 	return s.cacheKey
 }
 
-func (s *wifAppSource) getToken(_ context.Context) (*oauth2.Token, error) {
-	return s.source.Token()
+// getToken runs the token chain with the request's context, so a cancelled or
+// timed-out request stops waiting for the identity provider, STS and IAM
+// Credentials, and releases the provider's cache lock for the requests queued
+// behind it.
+func (s *wifAppSource) getToken(ctx context.Context) (*oauth2.Token, error) {
+	source, err := s.newTokenSource(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return source.Token()
+}
+
+// newTokenSource builds the token chain for ctx. oauth2 and externalaccount take
+// their HTTP client from the context. tokenProviderImpl caches the resulting
+// token, so the chain itself is not kept between requests.
+func (s *wifAppSource) newTokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	return externalaccount.NewTokenSource(context.WithValue(ctx, oauth2.HTTPClient, s.httpClient), s.config)
 }
 
 // idpSubjectTokenSupplier gets the subject token for the STS exchange from the
 // identity provider with the client credentials grant.
 type idpSubjectTokenSupplier struct {
-	source oauth2.TokenSource
+	// idp is shared by every request, so the client authentication style that
+	// auto-detection settles on is remembered.
+	idp *clientcredentials.Config
 }
 
-// SubjectToken implements externalaccount.SubjectTokenSupplier.
-func (s *idpSubjectTokenSupplier) SubjectToken(_ context.Context, _ externalaccount.SupplierOptions) (string, error) {
-	tok, err := s.source.Token()
+// SubjectToken implements externalaccount.SubjectTokenSupplier. ctx is the
+// context the token chain was built with.
+func (s *idpSubjectTokenSupplier) SubjectToken(ctx context.Context, _ externalaccount.SupplierOptions) (string, error) {
+	tok, err := s.idp.Token(ctx)
 	if err != nil {
 		return "", fmt.Errorf("fetching application token from identity provider: %w", err)
 	}

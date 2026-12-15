@@ -188,6 +188,62 @@ func TestWIFAppAccessTokenProvider(t *testing.T) {
 		assert.EqualValues(t, 0, f.stsCalls.Load())
 	})
 
+	// The first call to a hanging endpoint waits until its request is cancelled,
+	// and later calls go to the real fake, so the test can check that the next
+	// request is not stuck behind the cancelled one.
+	hangFirst := func(t *testing.T, next http.Handler) *httptest.Server {
+		t.Helper()
+		var calls atomic.Int32
+		release := make(chan struct{})
+		s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+		// Cleanups run last-in first-out: release the handler, then close the server.
+		t.Cleanup(s.Close)
+		t.Cleanup(func() { close(release) })
+		return s
+	}
+	for _, tc := range []struct {
+		name string
+		hang func(f *fakeWIFEndpoints, cfg *WIFAppConfig, t *testing.T)
+	}{
+		{"identity provider", func(f *fakeWIFEndpoints, cfg *WIFAppConfig, t *testing.T) {
+			cfg.IdpTokenURL = hangFirst(t, f.idp.Config.Handler).URL
+		}},
+		{"STS", func(f *fakeWIFEndpoints, cfg *WIFAppConfig, t *testing.T) {
+			cfg.stsURL = hangFirst(t, f.sts.Config.Handler).URL
+		}},
+	} {
+		t.Run("stops waiting for a hanging "+tc.name+" when the request is cancelled", func(t *testing.T) {
+			f := newFakeWIFEndpoints(t)
+			cfg := f.config()
+			tc.hang(f, cfg.WIFAppConfig, t)
+			provider, err := NewWIFAppAccessTokenProvider(cfg)
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			_, err = provider.GetAccessToken(ctx)
+			// oauth2 formats the STS error with %v, so match the text rather than the chain.
+			assert.ErrorContains(t, err, context.DeadlineExceeded.Error())
+			// Well under the 30 second HTTP timeout the call would otherwise wait for.
+			assert.Less(t, time.Since(start), 10*time.Second)
+
+			// The cancelled request released the cache lock and cached nothing.
+			token, err := provider.GetAccessToken(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, "federated-token", token)
+		})
+	}
+
 	t.Run("does not modify the caller's HTTP client", func(t *testing.T) {
 		f := newFakeWIFEndpoints(t)
 		cfg := f.config()
