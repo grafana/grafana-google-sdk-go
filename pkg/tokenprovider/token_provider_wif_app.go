@@ -139,7 +139,7 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 	httpClient := &http.Client{Timeout: wifAppHTTPTimeout}
 	if wif.HTTPClient != nil {
 		c := *wif.HTTPClient
-		if c.Timeout == 0 {
+		if c.Timeout <= 0 {
 			c.Timeout = wifAppHTTPTimeout
 		}
 		httpClient = &c
