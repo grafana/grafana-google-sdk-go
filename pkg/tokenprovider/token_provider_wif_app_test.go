@@ -122,7 +122,46 @@ func TestWIFAppAccessTokenProvider(t *testing.T) {
 		assert.Equal(t, "idp-app-jwt", f.stsForm.Get("subject_token"))
 		assert.Equal(t, wifAppJWTSubjectTokenType, f.stsForm.Get("subject_token_type"))
 		assert.Equal(t, testWIFAudience, f.stsForm.Get("audience"))
-		assert.Equal(t, wifAppCloudPlatformScope, f.stsForm.Get("scope"))
+		assert.Equal(t, testRouteScope, f.stsForm.Get("scope"), "the federated token gets the route's scopes")
+	})
+
+	t.Run("falls back to cloud-platform when the route has no scopes", func(t *testing.T) {
+		for _, impersonate := range []bool{false, true} {
+			f := newFakeWIFEndpoints(t)
+			cfg := f.config()
+			cfg.Scopes = []string{" ", ""}
+			if impersonate {
+				cfg.WIFAppConfig.ServiceAccountEmail = "sa@proj.iam.gserviceaccount.com"
+				cfg.WIFAppConfig.impersonationURL = f.iam.URL
+			}
+			provider, err := NewWIFAppAccessTokenProvider(cfg)
+			require.NoError(t, err)
+			_, err = provider.GetAccessToken(context.Background())
+			require.NoError(t, err)
+
+			f.mu.Lock()
+			assert.Equal(t, wifAppCloudPlatformScope, f.stsForm.Get("scope"))
+			if impersonate {
+				assert.Equal(t, []any{wifAppCloudPlatformScope}, f.iamBody["scope"])
+			}
+			f.mu.Unlock()
+		}
+	})
+
+	t.Run("treats a blank service account email as no impersonation", func(t *testing.T) {
+		f := newFakeWIFEndpoints(t)
+		cfg := f.config()
+		cfg.WIFAppConfig.ServiceAccountEmail = "  "
+		cfg.WIFAppConfig.impersonationURL = f.iam.URL
+		provider, err := NewWIFAppAccessTokenProvider(cfg)
+		require.NoError(t, err)
+
+		token, err := provider.GetAccessToken(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "federated-token", token)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		assert.Nil(t, f.iamBody, "IAM Credentials should not be called")
 	})
 
 	t.Run("caches tokens across calls", func(t *testing.T) {
@@ -253,6 +292,89 @@ func TestWIFAppAccessTokenProvider(t *testing.T) {
 		_, err := NewWIFAppAccessTokenProvider(cfg)
 		require.NoError(t, err)
 		assert.Zero(t, client.Timeout)
+		assert.Nil(t, client.CheckRedirect)
+	})
+
+	t.Run("sets a timeout when the caller's client has none", func(t *testing.T) {
+		for _, timeout := range []time.Duration{0, -time.Second} {
+			f := newFakeWIFEndpoints(t)
+			cfg := f.config()
+			cfg.WIFAppConfig.HTTPClient.Timeout = timeout
+			provider, err := NewWIFAppAccessTokenProvider(cfg)
+			require.NoError(t, err)
+			source := provider.(*tokenProviderImpl).tokenSource.(*wifAppSource)
+			assert.Equal(t, wifAppHTTPTimeout, source.httpClient.Timeout, "net/http treats %v as no timeout", timeout)
+		}
+	})
+
+	t.Run("refuses to follow the identity provider to another origin or to http", func(t *testing.T) {
+		var targetCalls atomic.Int32
+		target := func(newServer func(http.Handler) *httptest.Server) *httptest.Server {
+			s := newServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				targetCalls.Add(1)
+				writeJSON(w, map[string]any{"access_token": "stolen", "token_type": "Bearer", "expires_in": 3600})
+			}))
+			t.Cleanup(s.Close)
+			return s
+		}
+		for name, to := range map[string]*httptest.Server{
+			"another origin": target(httptest.NewTLSServer),
+			"http":           target(httptest.NewServer),
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newFakeWIFEndpoints(t)
+				cfg := f.config()
+				redirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					// 307 resends the POST body, which can hold the client secret.
+					http.Redirect(w, r, to.URL+"/token", http.StatusTemporaryRedirect)
+				}))
+				t.Cleanup(redirector.Close)
+				cfg.WIFAppConfig.IdpTokenURL = redirector.URL + "/token"
+				provider, err := NewWIFAppAccessTokenProvider(cfg)
+				require.NoError(t, err)
+
+				_, err = provider.GetAccessToken(context.Background())
+				require.ErrorContains(t, err, "refusing redirect")
+				assert.Zero(t, targetCalls.Load())
+			})
+		}
+	})
+}
+
+func TestWIFAppCheckRedirect(t *testing.T) {
+	redirect := func(t *testing.T, policy func(*http.Request, []*http.Request) error, from, to string, hops int) error {
+		t.Helper()
+		var via []*http.Request
+		for range hops {
+			r, err := http.NewRequest(http.MethodPost, from, nil)
+			require.NoError(t, err)
+			via = append(via, r)
+		}
+		req, err := http.NewRequest(http.MethodPost, to, nil)
+		require.NoError(t, err)
+		return policy(req, via)
+	}
+
+	t.Run("allows redirects within the same https origin", func(t *testing.T) {
+		policy := wifAppCheckRedirect(nil)
+		assert.NoError(t, redirect(t, policy, "https://idp.example/a", "https://IDP.example/b", 1))
+		assert.ErrorContains(t, redirect(t, policy, "https://idp.example/a", "https://idp.example/b", 10), "stopped after 10 redirects")
+	})
+
+	t.Run("refuses other origins and http", func(t *testing.T) {
+		policy := wifAppCheckRedirect(nil)
+		for _, to := range []string{"https://other.example/b", "https://idp.example:8443/b", "http://idp.example/b"} {
+			assert.ErrorContains(t, redirect(t, policy, "https://idp.example/a", to, 1), "refusing redirect", to)
+		}
+		// Without the original request, only the scheme can be checked.
+		assert.NoError(t, redirect(t, policy, "", "https://other.example/b", 0))
+		assert.ErrorContains(t, redirect(t, policy, "", "http://other.example/b", 0), "refusing redirect")
+	})
+
+	t.Run("keeps the caller's redirect policy", func(t *testing.T) {
+		callerErr := errors.New("caller says no")
+		policy := wifAppCheckRedirect(func(*http.Request, []*http.Request) error { return callerErr })
+		assert.ErrorIs(t, redirect(t, policy, "https://idp.example/a", "https://idp.example/b", 1), callerErr)
 	})
 }
 

@@ -83,6 +83,7 @@ type WIFAppConfig struct {
 	// HTTPClient is used for the identity provider, STS and IAM Credentials calls.
 	// Pass a client built from the data source's HTTP client options so that its
 	// proxy settings apply. Optional; when it has no timeout, a 30 second timeout is used.
+	// Redirects that leave https or the original origin are refused.
 	HTTPClient *http.Client
 
 	// Endpoint overrides for tests.
@@ -144,6 +145,10 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		}
 		httpClient = &c
 	}
+	// The token requests carry the client secret, the application token or the
+	// federated token, and net/http resends the body of a 307 or 308 redirect to
+	// its target. httpClient is a copy, so the caller's client is not modified.
+	httpClient.CheckRedirect = wifAppCheckRedirect(httpClient.CheckRedirect)
 
 	universe := wif.UniverseDomain
 	if universe == "" {
@@ -167,6 +172,8 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		TokenURL:             fmt.Sprintf(wifAppSTSTokenURL, universe),
 		SubjectTokenSupplier: &idpSubjectTokenSupplier{idp: idp},
 		UniverseDomain:       universe,
+		// The route's scopes for the federated token. STS requires a scope, so
+		// cloud-platform is the fallback when the route has none.
 		Scopes: nonBlank(cfg.Scopes),
 	}
 	if len(eaCfg.Scopes) == 0 {
@@ -269,6 +276,32 @@ func normalizeWIFAudience(provider, universe string) string {
 		universe = wifAppDefaultUniverse
 	}
 	return "//iam." + universe + "/" + strings.TrimPrefix(provider, "/")
+}
+
+// wifAppCheckRedirect returns a redirect policy that refuses redirects leaving
+// https or the original origin, and otherwise applies callerPolicy, or the
+// net/http default when it is nil.
+func wifAppCheckRedirect(callerPolicy func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			return fmt.Errorf("refusing redirect to %s://%s: workload identity federation token requests are only redirected over https",
+				req.URL.Scheme, req.URL.Host)
+		}
+		// net/http always passes the original request in via; the check keeps a
+		// direct call with none from panicking.
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("refusing redirect from https://%s to https://%s: workload identity federation token requests are only redirected within the same origin",
+				via[0].URL.Host, req.URL.Host)
+		}
+		if callerPolicy != nil {
+			return callerPolicy(req, via)
+		}
+		// net/http's default policy.
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
 }
 
 func nonBlank(values []string) []string {
