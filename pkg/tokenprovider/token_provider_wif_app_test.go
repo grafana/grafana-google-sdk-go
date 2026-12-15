@@ -232,10 +232,12 @@ func TestWIFAppAccessTokenProvider(t *testing.T) {
 			defer cancel()
 			start := time.Now()
 			_, err = provider.GetAccessToken(ctx)
-			// oauth2 formats the STS error with %v, so match the text rather than the chain.
-			assert.ErrorContains(t, err, context.DeadlineExceeded.Error())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
 			// Well under the 30 second HTTP timeout the call would otherwise wait for.
 			assert.Less(t, time.Since(start), 10*time.Second)
+			// A timed-out request isn't described as a configuration problem.
+			_, ok := WIFAppTokenErrorMessage(&TokenRetrievalError{Err: err})
+			assert.False(t, ok)
 
 			// The cancelled request released the cache lock and cached nothing.
 			token, err := provider.GetAccessToken(context.Background())

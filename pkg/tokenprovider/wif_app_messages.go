@@ -1,6 +1,7 @@
 package tokenprovider
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
@@ -30,7 +31,8 @@ func WIFAppConfigErrorMessage(err error) string {
 // WIFAppTokenErrorMessage describes a failure to get the Google access token,
 // that is, an error that wraps a *TokenRetrievalError from AuthMiddleware, with
 // what to check in the identity provider and Google Cloud. It reports false for
-// other errors, such as an unreachable Google API, which callers should report
+// other errors, such as an unreachable Google API, and for a request that was
+// cancelled or timed out while getting the token, which callers should report
 // as they are.
 //
 // Use it only for data sources configured for application identity:
@@ -38,6 +40,9 @@ func WIFAppConfigErrorMessage(err error) string {
 func WIFAppTokenErrorMessage(err error) (string, bool) {
 	var tokenErr *TokenRetrievalError
 	if !errors.As(err, &tokenErr) {
+		return "", false
+	}
+	if errors.Is(tokenErr.Err, context.Canceled) || errors.Is(tokenErr.Err, context.DeadlineExceeded) {
 		return "", false
 	}
 	return fmt.Sprintf(wifAppTokenErrorFormat, tokenErr.Err), true

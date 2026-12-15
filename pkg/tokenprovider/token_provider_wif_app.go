@@ -214,13 +214,20 @@ func (s *wifAppSource) getCacheKey() string {
 // getToken runs the token chain with the request's context, so a cancelled or
 // timed-out request stops waiting for the identity provider, STS and IAM
 // Credentials, and releases the provider's cache lock for the requests queued
-// behind it.
+// behind it. In that case it returns the context's error, so callers can tell a
+// cancelled request apart from a token failure.
 func (s *wifAppSource) getToken(ctx context.Context) (*oauth2.Token, error) {
 	source, err := s.newTokenSource(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return source.Token()
+	token, err := source.Token()
+	if err != nil && ctx.Err() != nil {
+		// oauth2 formats the STS and IAM Credentials errors with %v, so the
+		// context's error can't be found in err with errors.Is.
+		return nil, ctx.Err()
+	}
+	return token, err
 }
 
 // newTokenSource builds the token chain for ctx. oauth2 and externalaccount take
