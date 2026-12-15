@@ -184,20 +184,13 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		}
 	}
 
-	source := &wifAppSource{
-		cacheKey:   createCacheKey("wifapp", &cfg),
-		httpClient: httpClient,
-		config:     eaCfg,
-	}
-	// Check the configuration now, so that problems are reported when the provider
-	// is created rather than on the first request. This makes no network calls.
-	if _, err := source.newTokenSource(context.Background()); err != nil {
-		return nil, fmt.Errorf("creating workload identity federation token source: %w", err)
-	}
-
 	return &tokenProviderImpl{
-		tokenSource: source,
-		cache:       map[string]oauth2.Token{},
+		tokenSource: &wifAppSource{
+			cacheKey:   createCacheKey("wifapp", &cfg),
+			httpClient: httpClient,
+			config:     eaCfg,
+		},
+		cache: map[string]oauth2.Token{},
 	}, nil
 }
 
