@@ -167,9 +167,10 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 		TokenURL:             fmt.Sprintf(wifAppSTSTokenURL, universe),
 		SubjectTokenSupplier: &idpSubjectTokenSupplier{idp: idp},
 		UniverseDomain:       universe,
-		// The STS exchange scope. IAM roles, not this scope, limit what the federated
-		// identity can do.
-		Scopes: []string{wifAppCloudPlatformScope},
+		Scopes: nonBlank(cfg.Scopes),
+	}
+	if len(eaCfg.Scopes) == 0 {
+		eaCfg.Scopes = []string{wifAppCloudPlatformScope}
 	}
 	if wif.stsURL != "" {
 		eaCfg.TokenURL = wif.stsURL
