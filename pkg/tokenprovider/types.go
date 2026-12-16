@@ -18,6 +18,8 @@ type Config struct {
 	Delegates []string
 	// JwtTokenConfig is only used for JWT tokens
 	JwtTokenConfig *JwtTokenConfig
+	// WIFAppConfig is only used for Workload Identity Federation with an application identity
+	WIFAppConfig *WIFAppConfig
 }
 
 // JwtTokenConfig is the configuration for using JWT to fetch tokens.
