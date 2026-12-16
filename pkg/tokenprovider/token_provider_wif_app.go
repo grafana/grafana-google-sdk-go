@@ -185,10 +185,6 @@ func NewWIFAppAccessTokenProvider(cfg Config) (TokenProvider, error) {
 	if strings.TrimSpace(wif.ServiceAccountEmail) != "" {
 		// With impersonation, externalaccount keeps cloud-platform for the STS
 		// exchange and requests Scopes for the impersonated token.
-		eaCfg.Scopes = nonBlank(cfg.Scopes)
-		if len(eaCfg.Scopes) == 0 {
-			eaCfg.Scopes = []string{wifAppCloudPlatformScope}
-		}
 		eaCfg.ServiceAccountImpersonationURL = fmt.Sprintf(wifAppImpersonationURL, universe, strings.TrimSpace(wif.ServiceAccountEmail))
 		if wif.impersonationURL != "" {
 			eaCfg.ServiceAccountImpersonationURL = wif.impersonationURL
